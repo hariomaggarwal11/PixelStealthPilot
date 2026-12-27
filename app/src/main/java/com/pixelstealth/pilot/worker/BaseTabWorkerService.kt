@@ -1,4 +1,4 @@
-package com.pixelstealth.pilot.worker
+﻿package com.pixelstealth.pilot.worker
 
 import android.annotation.SuppressLint
 import android.app.Service
@@ -192,7 +192,7 @@ abstract class BaseTabWorkerService : Service() {
             android.net.Uri.parse(targetUrl).host.orEmpty().lowercase().removePrefix("www.")
         }.getOrDefault("")
 
-        val profile = runCatching { DeviceSpoofDatabase.fromJson(deviceProfileJson) }
+        val profile = runCatching { SpoofDeviceProfile.fromJson(deviceProfileJson) }
             .getOrElse { DeviceSpoofDatabase.profiles.first() }
 
         notifyState("PREPARING", "Applying proxy 127.0.0.1:$localProxyPort & stealth profile...")
@@ -211,7 +211,7 @@ abstract class BaseTabWorkerService : Service() {
         docStartHandler = null
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             docStartHandler = WebViewCompat.addDocumentStartJavaScript(wv, currentStealthScript, setOf("*"))
-            notifyLog("STEALTH", "Pre-DOM stealth armed (${profile.displayName} · $timezone · $locale)")
+            notifyLog("STEALTH", "Pre-DOM stealth armed (${profile.displayName} Â· $timezone Â· $locale)")
         }
 
         // Bind process-wide ProxyController strictly to this tab's Evoni loopback bridge (fail-closed)
@@ -230,7 +230,7 @@ abstract class BaseTabWorkerService : Service() {
                         "Accept-Language" to "$locale,en;q=0.9"
                     )
                     notifyState("LOADING", "Opening $targetUrl via $exitIp ($countryCode)")
-                    notifyLog("PROXY", "Bound 127.0.0.1:$localProxyPort -> $exitIp [$countryCode] · Ref: $referer")
+                    notifyLog("PROXY", "Bound 127.0.0.1:$localProxyPort -> $exitIp [$countryCode] Â· Ref: $referer")
                     wv.loadUrl(targetUrl, headers)
                 }
             )
