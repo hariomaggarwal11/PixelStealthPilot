@@ -14,7 +14,8 @@ enum class GeoRegionMode(val label: String) {
 }
 
 enum class SessionFormatMode(val label: String) {
-    PASSWORD_SUFFIX("Evomi Locked"),
+    PASSWORD_SUFFIX("Evomi Hard"),
+    NORMAL_STICKY("Evomi Normal"),
     USERNAME_SUFFIX("User Suffix"),
     CUSTOM("Custom")
 }
@@ -23,10 +24,10 @@ data class EvoniConfig(
     val evoniId: String = "",
     val password: String = "",
     val host: String = "",
-    val port: Int = 1000,
-    val protocol: ProxyProtocol = ProxyProtocol.HTTP,
+    val port: Int = 1002,
+    val protocol: ProxyProtocol = ProxyProtocol.SOCKS5,
     val sessionFormat: SessionFormatMode = SessionFormatMode.PASSWORD_SUFFIX,
-    val customTemplate: String = "{PASS}_country-{CC}_lockedsession-{SID}",
+    val customTemplate: String = "{PASS}_country-{CC}_hardsession-{SID}",
     val geoMode: GeoRegionMode = GeoRegionMode.US_AND_CA,
     val targetUrls: String = "https://www.figmentdesk.cv",
     val tabCount: Int = 2,
@@ -49,8 +50,12 @@ data class EvoniConfig(
         val ccLower = countryCode.lowercase()
         return when (sessionFormat) {
             SessionFormatMode.PASSWORD_SUFFIX -> {
-                // Evomi strict locked session: binds session to 1 fixed IP (never swaps mid-session)
-                evoniId.trim() to "${password.trim()}_country-${ccUpper}_lockedsession-${sessionId}"
+                // Evomi Core Residential Sticky Hard Session: PASSWORD_country-US_hardsession-9CHAR (no _lifetime-)
+                evoniId.trim() to "${password.trim()}_country-${ccUpper}_hardsession-${sessionId}"
+            }
+            SessionFormatMode.NORMAL_STICKY -> {
+                // Evomi Core Residential Normal Sticky Session: PASSWORD_country-US_session-9CHAR_lifetime-25
+                evoniId.trim() to "${password.trim()}_country-${ccUpper}_session-${sessionId}_lifetime-25"
             }
             SessionFormatMode.USERNAME_SUFFIX -> {
                 "${evoniId.trim()}-country-${ccLower}-session-${sessionId}" to password.trim()
@@ -95,15 +100,17 @@ data class TabProxyAssignment(
 )
 
 /**
- * Generates strictly 8-character alphanumeric session IDs (t1xxxxxx) matching Evomi's 6-10 char spec.
+ * Generates strictly 9-character UPPERCASE alphanumeric session IDs (e.g. T1A9K3M7P)
+ * matching Evomi's Core Residential Hard/Normal Sticky spec (e.g. 4S9K030GP / 9B8P97HY7).
  */
 object SessionIdGenerator {
     private val rng = SecureRandom()
-    private val alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+    private val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
     fun next(tabIndex: Int): String {
-        val sb = StringBuilder("t${tabIndex}")
-        repeat(6) {
+        val safeIdx = tabIndex.coerceIn(0, 9)
+        val sb = StringBuilder("T$safeIdx")
+        repeat(7) {
             sb.append(alphabet[rng.nextInt(alphabet.length)])
         }
         return sb.toString()

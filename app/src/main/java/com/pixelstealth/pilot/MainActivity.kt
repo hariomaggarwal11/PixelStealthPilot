@@ -337,7 +337,7 @@ private fun DashboardView(
         ) {
             Column {
                 Text("PixelStealth Pilot", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-                Text("Pixel 9 Local Engine \u2022 v2 Stealth", fontSize = 12.sp, color = TextSecondary)
+                Text("Pixel 9 Local Engine \u2022 v3 Hard-Lock", fontSize = 12.sp, color = TextSecondary)
             }
             StatusPill(
                 text = if (running) "RUNNING" else "IDLE",
@@ -474,13 +474,18 @@ private fun DashboardView(
                     .weight(1f)
                     .height(48.dp),
                 shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen)
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AccentGreen,
+                    contentColor = Color(0xFF042F1E),
+                    disabledContainerColor = CardInner,
+                    disabledContentColor = TextSecondary
+                )
             ) {
                 Text(
                     text = "\u25B6 Start (${config.tabCount} ${if (config.tabCount == 1) "Tab" else "Tabs"})",
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
-                    color = Color(0xFF042F1E),
+                    color = if (!running) Color(0xFF042F1E) else TextSecondary,
                     maxLines = 1,
                     softWrap = false
                 )
@@ -492,13 +497,18 @@ private fun DashboardView(
                     .width(104.dp)
                     .height(48.dp),
                 shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = AccentRed)
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AccentRed,
+                    contentColor = Color.White,
+                    disabledContainerColor = CardInner,
+                    disabledContentColor = TextMuted
+                )
             ) {
                 Text(
                     text = "\u25A0 Stop",
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
-                    color = Color.White,
+                    color = if (running) Color.White else TextMuted,
                     maxLines = 1,
                     softWrap = false
                 )
@@ -537,7 +547,7 @@ private fun MetricTile(label: String, value: String, accent: Color, modifier: Mo
 private fun TabStatusCard(tab: TabLiveState) {
     val statusColor = when (tab.status) {
         "REDIRECTED", "DWELLING", "BROWSING" -> AccentGreen
-        "ERROR" -> AccentRed
+        "ERROR", "ABORTED" -> AccentRed
         "COOLDOWN", "RETRY" -> AccentAmber
         "IDLE" -> TextMuted
         else -> AccentBlue
@@ -556,22 +566,23 @@ private fun TabStatusCard(tab: TabLiveState) {
         shape = RoundedCornerShape(16.dp)
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = "Tab #${tab.tabIndex}  \u2022  Cycle #${tab.cycleCount}",
                     color = TextPrimary,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
+                    fontSize = 14.sp,
+                    maxLines = 1
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusPill(tab.status, statusColor)
                     if (tab.ipLockStatus != "-") {
                         StatusPill("IP ${tab.ipLockStatus}", lockColor)
                     }
-                    StatusPill(tab.status, statusColor)
                 }
             }
 
@@ -697,7 +708,7 @@ private fun EvoniConfigView(
             }
         }
 
-        Text("Session Lock Format (Evomi Locked = 100% Fixed IP)", color = TextSecondary, fontSize = 12.sp)
+        Text("Session Lock Format (Evomi Hard = _hardsession- Strict IP)", color = TextSecondary, fontSize = 12.sp)
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)

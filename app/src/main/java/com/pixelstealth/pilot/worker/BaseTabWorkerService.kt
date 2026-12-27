@@ -54,6 +54,12 @@ abstract class BaseTabWorkerService : Service() {
     private var stealthAudited: Boolean = false
     private var cycleStartMs: Long = 0L
     private var currentStealthScript: String = ""
+    private var lastDwellUrl: String = ""
+
+    // Single-slot cancellable runnables prevent multi-hop timer stacking
+    private var settleRunnable: Runnable? = null
+    private var finishCycleRunnable: Runnable? = null
+    private var safetyTimeoutRunnable: Runnable? = null
 
     private val binder = object : ITabWorker.Stub() {
         override fun registerCallback(cb: ITabWorkerCallback?) {
@@ -116,6 +122,15 @@ abstract class BaseTabWorkerService : Service() {
         super.onDestroy()
     }
 
+    private fun cancelScheduledRunnables() {
+        settleRunnable?.let { mainHandler.removeCallbacks(it) }
+        finishCycleRunnable?.let { mainHandler.removeCallbacks(it) }
+        safetyTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        settleRunnable = null
+        finishCycleRunnable = null
+        safetyTimeoutRunnable = null
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureWebView(profile: SpoofDeviceProfile): WebView {
         val existing = webView
@@ -141,6 +156,8 @@ abstract class BaseTabWorkerService : Service() {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
+            loadsImagesAutomatically = true
+            blockNetworkImage = false
             useWideViewPort = true
             loadWithOverviewMode = true
             mediaPlaybackRequiresUserGesture = true
@@ -162,8 +179,9 @@ abstract class BaseTabWorkerService : Service() {
         override fun onConsoleMessage(cm: ConsoleMessage?): Boolean {
             if (cm != null && isTaskActive) {
                 val lvl = when (cm.messageLevel()) {
-                    ConsoleMessage.MessageLevel.ERROR -> "ERROR"
-                    ConsoleMessage.MessageLevel.WARNING -> "WARN"
+                    // Demote third-party page console errors (e.g. React #418 hydration) to WARN
+                    ConsoleMessage.MessageLevel.ERROR -> "WARN"
+                    ConsoleMessage.MessageLevel.WARNING -> "DEBUG"
                     else -> null
                 }
                 if (lvl != null) {
@@ -197,6 +215,7 @@ abstract class BaseTabWorkerService : Service() {
         dwellMinSec: Int,
         dwellMaxSec: Int
     ) {
+        cancelScheduledRunnables()
         mainHandler.removeCallbacksAndMessages(null)
         currentTabIndex = tabIndex
         currentWorkflowMode = workflowMode
@@ -206,6 +225,7 @@ abstract class BaseTabWorkerService : Service() {
         currentDwellMaxSec = dwellMaxSec
         hasRedirectedToDest = false
         stealthAudited = false
+        lastDwellUrl = ""
         cycleStartMs = System.currentTimeMillis()
         isTaskActive = true
         currentLandingHost = runCatching {
@@ -281,6 +301,11 @@ abstract class BaseTabWorkerService : Service() {
         }
     }
 
+    private fun isLandingHost(host: String): Boolean {
+        if (currentLandingHost.isBlank() || host.isBlank()) return false
+        return host == currentLandingHost || host.endsWith(".$currentLandingHost")
+    }
+
     private fun createStealthWebViewClient(): WebViewClient = object : WebViewClient() {
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
             super.onPageStarted(view, url, favicon)
@@ -290,6 +315,11 @@ abstract class BaseTabWorkerService : Service() {
             }
             val safeUrl = url.orEmpty()
             notifyUrl(safeUrl)
+
+            // Cancel previous hop's pending settle & dwell timers so multi-hop chains never stack
+            settleRunnable?.let { mainHandler.removeCallbacks(it) }
+            settleRunnable = null
+
             val elapsedMs = System.currentTimeMillis() - cycleStartMs
             val host = runCatching {
                 android.net.Uri.parse(safeUrl).host.orEmpty().lowercase().removePrefix("www.")
@@ -302,7 +332,12 @@ abstract class BaseTabWorkerService : Service() {
                 details = mapOf("url" to safeUrl, "host" to host, "elapsedMs" to elapsedMs.toString())
             )
 
-            if (currentLandingHost.isNotBlank() && host.isNotBlank() && host != currentLandingHost && !host.endsWith(".$currentLandingHost")) {
+            if (currentLandingHost.isNotBlank() && host.isNotBlank() && !isLandingHost(host)) {
+                finishCycleRunnable?.let { mainHandler.removeCallbacks(it) }
+                finishCycleRunnable = null
+                safetyTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                safetyTimeoutRunnable = null
+
                 hasRedirectedToDest = true
                 notifyState("REDIRECTED", "Destination reached: $host")
                 notifyDeepLog(
@@ -320,14 +355,25 @@ abstract class BaseTabWorkerService : Service() {
             val safeUrl = url.orEmpty()
             if (safeUrl.isBlank() || safeUrl == "about:blank") return
 
-            if (!stealthAudited) {
+            val host = runCatching {
+                android.net.Uri.parse(safeUrl).host.orEmpty().lowercase().removePrefix("www.")
+            }.getOrDefault("")
+
+            // Ignore stale landing page finish event if we already redirected out
+            if (hasRedirectedToDest && isLandingHost(host)) return
+
+            // Prevent repeated onPageFinished spam on the exact same destination URL
+            if (hasRedirectedToDest && safeUrl == lastDwellUrl) return
+
+            if (!stealthAudited && isLandingHost(host)) {
                 stealthAudited = true
                 runStealthSelfAudit(view)
             }
 
+            settleRunnable?.let { mainHandler.removeCallbacks(it) }
             val settleMs = 900L + rng.nextInt(1400)
-            mainHandler.postDelayed({
-                if (!isTaskActive) return@postDelayed
+            val task = Runnable {
+                if (!isTaskActive) return@Runnable
                 val workflowJs = VisitWorkflowBuilder.buildScript(
                     workflowMode = currentWorkflowMode,
                     customJs = currentCustomJs,
@@ -336,32 +382,45 @@ abstract class BaseTabWorkerService : Service() {
                     dwellMaxSec = currentDwellMaxSec
                 )
                 view.evaluateJavascript(workflowJs) { rawResult ->
+                    if (!isTaskActive) return@evaluateJavascript
                     val cleaned = rawResult?.trim('"').orEmpty()
-                    if (cleaned.startsWith("started:")) {
-                        val persona = cleaned.removePrefix("started:")
-                        notifyState("BROWSING", "Persona: $persona")
-                        notifyDeepLog(
-                            level = "INFO",
-                            tag = "FLOW",
-                            msg = "Started randomized workflow -> $persona",
-                            details = mapOf("persona" to persona, "url" to safeUrl)
-                        )
-                    } else if (cleaned == "dest_dwell") {
-                        notifyState("DWELLING", "Reading destination page...")
-                        notifyDeepLog("INFO", "DWELL", "Natural dwell active on destination", mapOf("url" to safeUrl))
-                        scheduleCycleFinish()
-                    } else if (cleaned.isNotBlank() && cleaned != "null") {
-                        notifyDeepLog("DEBUG", "JS", cleaned.take(140))
+                    when {
+                        cleaned.startsWith("started:") -> {
+                            val persona = cleaned.removePrefix("started:")
+                            notifyState("BROWSING", "Persona: $persona")
+                            notifyDeepLog(
+                                level = "INFO",
+                                tag = "FLOW",
+                                msg = "Started randomized workflow -> $persona",
+                                details = mapOf("persona" to persona, "url" to safeUrl)
+                            )
+                        }
+                        cleaned == "dest_dwell" -> {
+                            lastDwellUrl = safeUrl
+                            notifyState("DWELLING", "Reading destination page...")
+                            notifyDeepLog("INFO", "DWELL", "Natural dwell active on destination", mapOf("url" to safeUrl))
+                            scheduleCycleFinish()
+                        }
+                        // Suppress repetitive active:dest_dwell / active:* spam from sub-navigations
+                        cleaned.startsWith("active:") || cleaned.isBlank() || cleaned == "null" -> Unit
+                        else -> notifyDeepLog("DEBUG", "JS", cleaned.take(140))
                     }
                 }
-            }, settleMs)
+            }
+            settleRunnable = task
+            mainHandler.postDelayed(task, settleMs)
 
-            val maxWaitMs = ((currentDwellMaxSec + 28).coerceAtLeast(35)) * 1000L
-            mainHandler.postDelayed({
-                if (isTaskActive && !hasRedirectedToDest) {
-                    notifyState("CYCLE_DONE", "Browse-only cycle finished cleanly")
+            // Single safety fallback for browse-only sessions (cancelled once redirected)
+            if (!hasRedirectedToDest && safetyTimeoutRunnable == null) {
+                val maxWaitMs = ((currentDwellMaxSec + 28).coerceAtLeast(35)) * 1000L
+                val safety = Runnable {
+                    if (isTaskActive && !hasRedirectedToDest) {
+                        notifyState("CYCLE_DONE", "Browse-only cycle finished cleanly")
+                    }
                 }
-            }, maxWaitMs)
+                safetyTimeoutRunnable = safety
+                mainHandler.postDelayed(safety, maxWaitMs)
+            }
         }
 
         override fun onReceivedError(
@@ -375,8 +434,16 @@ abstract class BaseTabWorkerService : Service() {
             val code = error?.errorCode ?: -1
             val desc = error?.description?.toString() ?: "network_error"
             val reqUrl = request?.url?.toString().orEmpty().take(180)
+
+            // Aborted sub-resources (e.g. images cancelled during CTA click navigation) are normal Chromium behavior
+            val isAbortedSub = !isMain && (code == -1 || desc.contains("ERR_FAILED") || desc.contains("ERR_ABORTED"))
+            val lvl = when {
+                isMain -> "ERROR"
+                isAbortedSub -> "DEBUG"
+                else -> "WARN"
+            }
             notifyDeepLog(
-                level = if (isMain) "ERROR" else "WARN",
+                level = lvl,
                 tag = "NET_ERR",
                 msg = "${if (isMain) "MAIN" else "SUB"} error ($code): $desc -> $reqUrl",
                 details = mapOf(
@@ -494,17 +561,22 @@ abstract class BaseTabWorkerService : Service() {
     }
 
     private fun scheduleCycleFinish() {
+        // Always cancel any earlier hop's dwell timer before scheduling a fresh one
+        finishCycleRunnable?.let { mainHandler.removeCallbacks(it) }
         val dwellSec = currentDwellMinSec + rng.nextInt((currentDwellMaxSec - currentDwellMinSec).coerceAtLeast(1) + 1)
         notifyDeepLog("INFO", "DWELL", "Holding destination for ${dwellSec}s before rotating IP/Session")
-        mainHandler.postDelayed({
+        val finish = Runnable {
             if (isTaskActive) {
                 notifyState("CYCLE_DONE", "Completed (${dwellSec}s dwell)")
             }
-        }, dwellSec * 1000L)
+        }
+        finishCycleRunnable = finish
+        mainHandler.postDelayed(finish, dwellSec * 1000L)
     }
 
     private fun stopActiveSession() {
         isTaskActive = false
+        cancelScheduledRunnables()
         mainHandler.removeCallbacksAndMessages(null)
         runCatching { webView?.stopLoading() }
         runCatching { webView?.loadUrl("about:blank") }

@@ -14,10 +14,6 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/**
- * Local-only AES-256-GCM storage backed by Pixel 9 Android Keystore (Titan M2 / TEE).
- * No account, no cloud sync, no telemetry.
- */
 class LocalVault(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("psp_local_vault_v1", Context.MODE_PRIVATE)
 
@@ -101,8 +97,8 @@ class LocalVault(context: Context) {
 
     fun loadConfig(): EvoniConfig {
         val proto = runCatching {
-            ProxyProtocol.valueOf(prefs.getString("evoni_proto", ProxyProtocol.HTTP.name)!!)
-        }.getOrDefault(ProxyProtocol.HTTP)
+            ProxyProtocol.valueOf(prefs.getString("evoni_proto", ProxyProtocol.SOCKS5.name)!!)
+        }.getOrDefault(ProxyProtocol.SOCKS5)
         val fmt = runCatching {
             SessionFormatMode.valueOf(prefs.getString("evoni_fmt", SessionFormatMode.PASSWORD_SUFFIX.name)!!)
         }.getOrDefault(SessionFormatMode.PASSWORD_SUFFIX)
@@ -114,10 +110,10 @@ class LocalVault(context: Context) {
             evoniId = decrypt(prefs.getString("evoni_id", "").orEmpty()),
             password = decrypt(prefs.getString("evoni_pass", "").orEmpty()),
             host = prefs.getString("evoni_host", "").orEmpty(),
-            port = prefs.getInt("evoni_port", 1000),
+            port = prefs.getInt("evoni_port", 1002),
             protocol = proto,
             sessionFormat = fmt,
-            customTemplate = prefs.getString("evoni_custom_tpl", "{PASS}_country-{CC}_session-{SID}_lifetime-30").orEmpty(),
+            customTemplate = prefs.getString("evoni_custom_tpl", "{PASS}_country-{CC}_hardsession-{SID}").orEmpty(),
             geoMode = geo,
             targetUrls = prefs.getString("target_urls", "https://www.figmentdesk.cv").orEmpty(),
             tabCount = prefs.getInt("tab_count", 2).coerceIn(1, 4),

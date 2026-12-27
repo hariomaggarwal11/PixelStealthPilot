@@ -20,8 +20,10 @@
     <application
         android:name=".PixelStealthApp"
         android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
         android:label="PixelStealth Pilot"
         android:networkSecurityConfig="@xml/network_security_config"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.PixelStealthPilot"
         android:usesCleartextTraffic="true">

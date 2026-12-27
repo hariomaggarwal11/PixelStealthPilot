@@ -86,6 +86,7 @@ object PilotCoordinator {
     private val tabJobs = ConcurrentHashMap<Int, Job>()
     private val tabCycleSignals = ConcurrentHashMap<Int, MutableStateFlow<String>>()
     private val redirectIpChecked = ConcurrentHashMap<Int, Boolean>()
+    private val redirectCountedThisCycle = ConcurrentHashMap<Int, Boolean>()
 
     private val _running = MutableStateFlow(false)
     val running: StateFlow<Boolean> = _running
@@ -110,7 +111,9 @@ object PilotCoordinator {
             val dt = detail.orEmpty()
             updateTab(tabIndex) { it.copy(status = st, detail = dt) }
             if (st == "REDIRECTED") {
-                _metrics.value = _metrics.value.copy(totalRedirects = _metrics.value.totalRedirects + 1)
+                if (redirectCountedThisCycle.putIfAbsent(tabIndex, true) == null) {
+                    _metrics.value = _metrics.value.copy(totalRedirects = _metrics.value.totalRedirects + 1)
+                }
                 triggerPostRedirectIpVerification(tabIndex)
             }
             if (st == "CYCLE_DONE" || st == "ERROR") {
@@ -174,20 +177,29 @@ object PilotCoordinator {
                             )
                         )
                     } else {
-                        updateTab(tabIndex) { it.copy(ipLockStatus = "DRIFT") }
+                        updateTab(tabIndex) {
+                            it.copy(
+                                status = "ABORTED",
+                                ipLockStatus = "DRIFT",
+                                detail = "IP drifted ($startIp -> ${postGeo.ip}) | Rotating immediately"
+                            )
+                        }
                         _metrics.value = _metrics.value.copy(ipDriftCount = _metrics.value.ipDriftCount + 1)
                         addDeepLog(
                             source = "Tab $tabIndex",
                             level = "ERROR",
                             tag = "IP_CHECK",
-                            message = "IP DRIFT DETECTED: start=$startIp != redirect=${postGeo.ip}",
+                            message = "IP DRIFT AUTO-ABORT: start=$startIp != redirect=${postGeo.ip}",
                             details = mapOf(
                                 "startIp" to startIp,
                                 "redirectIp" to postGeo.ip,
                                 "country" to postGeo.countryCode,
-                                "verdict" to "DRIFT"
+                                "verdict" to "DRIFT_ABORTED"
                             )
                         )
+                        runCatching { workers[tabIndex]?.stopTask() }
+                        runCatching { workers[tabIndex]?.clearSessionData() }
+                        tabCycleSignals[tabIndex]?.value = "IP_DRIFT"
                     }
                 },
                 onFailure = { err ->
@@ -195,7 +207,7 @@ object PilotCoordinator {
                         source = "Tab $tabIndex",
                         level = "WARN",
                         tag = "IP_CHECK",
-                        message = "Post-redirect IP check failed (strict lock prevented swap): ${err.message}",
+                        message = "Post-redirect IP check failed (hard lock blocked swap): ${err.message}",
                         details = mapOf("startIp" to startIp, "error" to (err.message ?: "unknown"))
                     )
                 }
@@ -214,6 +226,7 @@ object PilotCoordinator {
         activeIps.clear()
         activeDeviceIds.clear()
         redirectIpChecked.clear()
+        redirectCountedThisCycle.clear()
         addDeepLog(
             source = "Core",
             level = "INFO",
@@ -263,6 +276,7 @@ object PilotCoordinator {
         activeIps.clear()
         activeDeviceIds.clear()
         redirectIpChecked.clear()
+        redirectCountedThisCycle.clear()
 
         val appCtx = context.applicationContext
         connections.forEach { (_, conn) ->
@@ -303,10 +317,9 @@ object PilotCoordinator {
             val res1 = GeoIpVerifier.verifyViaLocalProxy(port, expectedCountry = null)
             res1.fold(
                 onSuccess = { geo1 ->
-                    // Second probe on the exact same locked session to verify IP does not rotate
                     val res2 = GeoIpVerifier.verifyViaLocalProxy(port, expectedCountry = null)
                     val ip2 = res2.getOrNull()?.ip ?: geo1.ip
-                    val lockVerdict = if (ip2 == geo1.ip) "LOCKED OK" else "DRIFT ($ip2)"
+                    val lockVerdict = if (ip2 == geo1.ip) "HARD LOCKED OK" else "DRIFT ($ip2)"
                     addDeepLog(
                         source = "ProxyTest",
                         level = if (ip2 == geo1.ip) "INFO" else "ERROR",
@@ -319,7 +332,8 @@ object PilotCoordinator {
                             "city" to geo1.city,
                             "tz" to geo1.timezone,
                             "latencyMs" to geo1.latencyMs.toString(),
-                            "sessionId" to sid
+                            "sessionId" to sid,
+                            "format" to config.sessionFormat.label
                         )
                     )
                     "OK | ${geo1.ip} (${geo1.countryCode}, ${geo1.city}) | $lockVerdict | ${geo1.latencyMs}ms | SID: $sid"
@@ -351,12 +365,13 @@ object PilotCoordinator {
         while (scope.isActive && _running.value) {
             cycle += 1
             redirectIpChecked.remove(tabIndex)
+            redirectCountedThisCycle.remove(tabIndex)
             _metrics.value = _metrics.value.copy(totalCycles = _metrics.value.totalCycles + 1)
             val targetUrl = urls[(cycle + tabIndex - 2).mod(urls.size)]
             updateTab(tabIndex) {
                 it.copy(
                     status = "ALLOCATING",
-                    detail = "Assigning locked US/CA Session & IP...",
+                    detail = "Assigning hard-locked US/CA Session & IP...",
                     ipLockStatus = "PENDING",
                     cycleCount = cycle
                 )
@@ -444,7 +459,7 @@ object PilotCoordinator {
 
             val deadline = System.currentTimeMillis() + 95_000L
             while (scope.isActive && _running.value && signal.value == "RUNNING" && System.currentTimeMillis() < deadline) {
-                delay(1000L)
+                delay(500L)
             }
             if (signal.value == "RUNNING") {
                 addDeepLog("Tab $tabIndex", "WARN", "TIMEOUT", "Cycle #$cycle hit 95s hard cap -> rotating")
@@ -458,8 +473,14 @@ object PilotCoordinator {
 
             if (!config.loopCycles || !_running.value) break
 
-            val cooldownSec = 6 + rng.nextInt(15)
-            updateTab(tabIndex) { it.copy(status = "COOLDOWN", detail = "Rotating locked IP & device in ${cooldownSec}s...") }
+            val cooldownSec = if (signal.value == "IP_DRIFT") 3 else (6 + rng.nextInt(15))
+            updateTab(tabIndex) {
+                it.copy(
+                    status = "COOLDOWN",
+                    detail = if (signal.value == "IP_DRIFT") "Drift aborted -> fresh IP in ${cooldownSec}s..."
+                    else "Rotating locked IP & device in ${cooldownSec}s..."
+                )
+            }
             delay(cooldownSec * 1000L)
         }
     }
