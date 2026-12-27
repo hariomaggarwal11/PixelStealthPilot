@@ -508,12 +508,14 @@ object PilotCoordinator {
         val worker = workers.remove(tabIndex)
         if (worker != null) {
             runCatching { worker.terminateProcess() }
+            // Let terminateProcess() finish IPC & spawn kill thread before unbinding
+            delay(160L)
         }
         connections.remove(tabIndex)?.let { conn ->
             runCatching { context.unbindService(conn) }
         }
-        // Give :tabN process time to terminate and release file handles
-        delay(380L)
+        // Give :tabN process time to exit and release all SQLite/cache file locks
+        delay(360L)
 
         val (deletedEntries, freedBytes) = nukeTabWebViewDirectories(context, tabIndex)
         if (worker != null || deletedEntries > 0) {

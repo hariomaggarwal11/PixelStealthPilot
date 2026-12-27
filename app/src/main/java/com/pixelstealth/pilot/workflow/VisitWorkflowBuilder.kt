@@ -227,20 +227,37 @@ $SHARED_DOM_HELPERS
     const el = window[TK];
     if (!el || !el.isConnected) return JSON.stringify({ found: false });
 
-    const r = el.getBoundingClientRect();
     const vw = window.innerWidth || 412;
     const vh = window.innerHeight || 915;
+    let r = el.getBoundingClientRect();
     if (r.width <= 2 || r.height <= 2) return JSON.stringify({ found: false });
 
-    const cx = Math.max(4, Math.min(vw - 4, r.left + r.width * (0.30 + Math.random() * 0.40)));
-    const cy = Math.max(4, Math.min(vh - 4, r.top + r.height * (0.30 + Math.random() * 0.40)));
+    // If still outside comfortable viewport band after native swipe, center element before tapping
+    const midY = r.top + r.height * 0.5;
+    if (midY < vh * 0.14 || midY > vh * 0.86) {
+      try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (_) {
+        try { el.scrollIntoView(true); } catch (__) {}
+      }
+      r = el.getBoundingClientRect();
+    }
+
+    const cx = Math.max(8, Math.min(vw - 8, r.left + r.width * (0.30 + Math.random() * 0.40)));
+    const cy = Math.max(8, Math.min(vh - 8, r.top + r.height * (0.30 + Math.random() * 0.40)));
 
     const rec = { touchTrusted: false, clickTrusted: false };
     window[VK] = rec;
-    const onTouch = (e) => { if (e && e.isTrusted) rec.touchTrusted = true; };
-    const onClick = (e) => { if (e && e.isTrusted) rec.clickTrusted = true; };
-    document.addEventListener('touchstart', onTouch, { capture: true, once: true, passive: true });
-    document.addEventListener('click', onClick, { capture: true, once: true, passive: true });
+    const hitTarget = (t) => {
+      if (!t) return false;
+      try { return t === el || el.contains(t) || (t.contains && t.contains(el)); } catch (_) { return false; }
+    };
+    const onTouch = (e) => { if (e && e.isTrusted && hitTarget(e.target)) rec.touchTrusted = true; };
+    const onClick = (e) => { if (e && e.isTrusted && hitTarget(e.target)) rec.clickTrusted = true; };
+    document.addEventListener('touchstart', onTouch, { capture: true, passive: true });
+    document.addEventListener('click', onClick, { capture: true, passive: true });
+    setTimeout(() => {
+      document.removeEventListener('touchstart', onTouch, true);
+      document.removeEventListener('click', onClick, true);
+    }, 1800);
 
     return JSON.stringify({ found: true, cx: cx, cy: cy, vw: vw, vh: vh });
   } catch (e) {

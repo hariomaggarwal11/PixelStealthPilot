@@ -127,12 +127,13 @@ abstract class BaseTabWorkerService : Service() {
                 docStartHandler = null
                 runCatching { webView?.destroy() }
                 webView = null
-                // Delay 90ms so the Binder IPC reply completes cleanly before process exit
-                mainHandler.postDelayed({
-                    runCatching { Process.killProcess(Process.myPid()) }
-                    exitProcess(0)
-                }, 90L)
             }
+            // Dedicated thread cannot be cancelled by onDestroy() -> mainHandler.removeCallbacksAndMessages(null)
+            Thread {
+                runCatching { Thread.sleep(140L) }
+                runCatching { Process.killProcess(Process.myPid()) }
+                exitProcess(0)
+            }.start()
         }
     }
 
