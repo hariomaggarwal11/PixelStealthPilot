@@ -8,6 +8,15 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- Official Shizuku & Shizuku+ / OmniShizuku API permissions -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+    <uses-permission android:name="com.gfxgamerlab.shizukuplus.permission.API_V23" />
+
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+        <package android:name="com.gfxgamerlab.shizukuplus" />
+    </queries>
+
     <application
         android:name=".PixelStealthApp"
         android:allowBackup="false"
@@ -16,6 +25,10 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.PixelStealthPilot"
         android:usesCleartextTraffic="true">
+
+        <meta-data
+            android:name="moe.shizuku.client.V3_SUPPORT"
+            android:value="true" />
 
         <activity
             android:name=".MainActivity"
@@ -27,12 +40,32 @@
             </intent-filter>
         </activity>
 
+        <!-- Mandatory ShizukuProvider so Shizuku / OmniShizuku server can deliver Binder -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <!-- FileProvider for sharing exported JSON diagnostic reports -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <service
             android:name=".service.PilotForegroundService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
-        <!-- 4 Process-Isolated WebView Workers (independent cookies, cache, storage & proxy per tab) -->
+        <!-- 4 Process-Isolated WebView Workers -->
         <service
             android:name=".worker.TabWorkerService1"
             android:exported="false"

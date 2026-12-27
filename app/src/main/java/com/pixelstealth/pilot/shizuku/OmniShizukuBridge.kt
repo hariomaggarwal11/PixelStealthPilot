@@ -1,13 +1,18 @@
-﻿package com.pixelstealth.pilot.shizuku
+package com.pixelstealth.pilot.shizuku
 
 import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
+import com.pixelstealth.pilot.BuildConfig
+import com.pixelstealth.pilot.service.PilotCoordinator
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
@@ -15,17 +20,16 @@ data class ShizukuBridgeState(
     val binderAlive: Boolean = false,
     val permissionGranted: Boolean = false,
     val serviceBound: Boolean = false,
+    val shellVerified: Boolean = false,
     val uid: Int = -1,
-    val statusText: String = "Checking OmniShizuku..."
+    val serverVersion: Int = -1,
+    val statusText: String = "Checking Shizuku / OmniShizuku...",
+    val lastVerifyOutput: String = ""
 )
 
-/**
- * OmniShizuku / Shizuku Privileged Bridge (adapted from AutoPilot's ShizukuShellUserService).
- * Works cleanly in both UID 0 (Root/Sui/OmniShizuku-root) and UID 2000 (ADB/Wireless Debugging shell)
- * without throwing errors.
- */
 object OmniShizukuBridge {
     private const val REQ_CODE = 9009
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(ShizukuBridgeState())
     val state: StateFlow<ShizukuBridgeState> = _state
 
@@ -36,52 +40,70 @@ object OmniShizukuBridge {
     private var savedPrivateDnsSpec: String? = null
     private var savedAutoTz: String? = null
     private var initialized = false
+    private var bindingInProgress = false
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            bindingInProgress = false
             val stub = IShizukuShellService.Stub.asInterface(service)
             shellService = stub
-            val uid = runCatching { stub.uid }.getOrDefault(Shizuku.getUid())
+            val uid = runCatching { stub.uid }.getOrDefault(runCatching { Shizuku.getUid() }.getOrDefault(-1))
+            val ver = runCatching { Shizuku.getVersion() }.getOrDefault(-1)
             val modeLabel = if (uid == 0) "Root (UID 0)" else "Shell (UID $uid)"
             _state.value = _state.value.copy(
                 binderAlive = true,
                 permissionGranted = true,
                 serviceBound = true,
                 uid = uid,
-                statusText = "OmniShizuku Ready Â· $modeLabel"
+                serverVersion = ver,
+                statusText = "Shizuku Connected | $modeLabel (v$ver)"
             )
+            PilotCoordinator.addDeepLog(
+                source = "Shizuku",
+                level = "INFO",
+                tag = "SHIZUKU",
+                message = "UserService bound: $modeLabel (API v$ver)",
+                details = mapOf("uid" to uid.toString(), "serverVersion" to ver.toString())
+            )
+            scope.launch { verifyShellNow() }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            bindingInProgress = false
             shellService = null
             _state.value = _state.value.copy(
                 serviceBound = false,
-                statusText = "OmniShizuku UserService disconnected"
+                shellVerified = false,
+                statusText = "Shizuku UserService disconnected"
             )
+            PilotCoordinator.addDeepLog("Shizuku", "WARN", "SHIZUKU", "UserService disconnected")
         }
     }
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        PilotCoordinator.addDeepLog("Shizuku", "INFO", "SHIZUKU", "Binder received from Shizuku server")
         refreshStatus()
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        bindingInProgress = false
         shellService = null
         _state.value = ShizukuBridgeState(
             binderAlive = false,
             permissionGranted = false,
             serviceBound = false,
-            statusText = "OmniShizuku daemon offline"
+            shellVerified = false,
+            statusText = "Shizuku binder dead (restart Shizuku / Wireless Debugging)"
         )
+        PilotCoordinator.addDeepLog("Shizuku", "WARN", "SHIZUKU", "Binder died")
     }
 
     private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { code, result ->
         if (code == REQ_CODE && result == PackageManager.PERMISSION_GRANTED) {
+            PilotCoordinator.addDeepLog("Shizuku", "INFO", "SHIZUKU", "Permission granted by user")
             refreshStatus()
-            userServiceArgs?.let { args ->
-                runCatching { Shizuku.bindUserService(args, connection) }
-            }
         } else {
+            PilotCoordinator.addDeepLog("Shizuku", "WARN", "SHIZUKU", "Permission denied (code=$code, result=$result)")
             refreshStatus()
         }
     }
@@ -97,13 +119,15 @@ object OmniShizukuBridge {
         )
             .daemon(false)
             .processNameSuffix("omni_shizuku")
-            .debuggable(false)
-            .version(1)
+            .debuggable(BuildConfig.DEBUG)
+            .version(2)
 
         runCatching {
             Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
             Shizuku.addBinderDeadListener(binderDeadListener)
             Shizuku.addRequestPermissionResultListener(permissionResultListener)
+        }.onFailure { err ->
+            PilotCoordinator.addDeepLog("Shizuku", "ERROR", "SHIZUKU", "Listener init failed: ${err.message}")
         }
         refreshStatus()
     }
@@ -111,52 +135,115 @@ object OmniShizukuBridge {
     fun refreshStatus() {
         val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!alive) {
-            _state.value = ShizukuBridgeState(
+            _state.value = _state.value.copy(
                 binderAlive = false,
-                statusText = "OmniShizuku not running (start OmniShizuku / Wireless Debugging)"
+                permissionGranted = false,
+                serviceBound = false,
+                shellVerified = false,
+                statusText = "Shizuku binder not received (open Shizuku, ensure Running, then return here)"
             )
             return
         }
-        val granted = runCatching {
-            !Shizuku.isPreV11() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        }.getOrDefault(false)
 
+        val ver = runCatching { Shizuku.getVersion() }.getOrDefault(-1)
+        val preV11 = runCatching { Shizuku.isPreV11() }.getOrDefault(false)
+        val granted = runCatching {
+            !preV11 && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
         val uid = runCatching { Shizuku.getUid() }.getOrDefault(-1)
+
         if (granted) {
-            if (shellService == null) {
-                userServiceArgs?.let { args ->
-                    runCatching { Shizuku.bindUserService(args, connection) }
+            val svcAlive = runCatching { shellService?.asBinder()?.pingBinder() == true }.getOrDefault(false)
+            if (!svcAlive) {
+                shellService = null
+                if (!bindingInProgress) {
+                    bindingInProgress = true
+                    userServiceArgs?.let { args ->
+                        runCatching { Shizuku.bindUserService(args, connection) }
+                            .onFailure { err ->
+                                bindingInProgress = false
+                                PilotCoordinator.addDeepLog(
+                                    "Shizuku",
+                                    "ERROR",
+                                    "SHIZUKU",
+                                    "bindUserService failed: ${err.message}"
+                                )
+                            }
+                    }
                 }
             }
             val modeLabel = if (uid == 0) "Root (UID 0)" else "Shell (UID $uid)"
             _state.value = _state.value.copy(
                 binderAlive = true,
                 permissionGranted = true,
-                serviceBound = shellService != null,
+                serviceBound = svcAlive,
                 uid = uid,
-                statusText = if (shellService != null) "OmniShizuku Ready Â· $modeLabel" else "Binding OmniShizuku ($modeLabel)..."
+                serverVersion = ver,
+                statusText = if (svcAlive) {
+                    if (_state.value.shellVerified) "Shizuku Verified | $modeLabel (v$ver)"
+                    else "Shizuku Bound | $modeLabel (v$ver)"
+                } else {
+                    "Binding Shizuku UserService ($modeLabel)..."
+                }
             )
         } else {
-            _state.value = ShizukuBridgeState(
+            _state.value = _state.value.copy(
                 binderAlive = true,
                 permissionGranted = false,
                 serviceBound = false,
+                shellVerified = false,
                 uid = uid,
-                statusText = "OmniShizuku active Â· Tap to grant permission"
+                serverVersion = ver,
+                statusText = "Shizuku active (v$ver) | Tap Grant Permission"
             )
         }
     }
 
     fun requestPermission() {
         runCatching {
-            if (Shizuku.pingBinder() && !Shizuku.isPreV11()) {
-                if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
-                    refreshStatus()
-                } else {
-                    Shizuku.requestPermission(REQ_CODE)
-                }
+            if (!Shizuku.pingBinder()) {
+                PilotCoordinator.addDeepLog("Shizuku", "WARN", "SHIZUKU", "Cannot request permission: binder offline")
+                refreshStatus()
+                return
             }
+            if (Shizuku.isPreV11()) {
+                PilotCoordinator.addDeepLog("Shizuku", "ERROR", "SHIZUKU", "Shizuku server pre-v11 unsupported")
+                return
+            }
+            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                refreshStatus()
+            } else {
+                Shizuku.requestPermission(REQ_CODE)
+            }
+        }.onFailure { err ->
+            PilotCoordinator.addDeepLog("Shizuku", "ERROR", "SHIZUKU", "requestPermission error: ${err.message}")
         }
+    }
+
+    suspend fun verifyShellNow(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (shellService == null) {
+            refreshStatus()
+            return@withContext (false to "UserService not bound yet")
+        }
+        val (code, out) = exec("id; echo \"dns=\$(settings get global private_dns_mode 2>/dev/null)\"; echo \"tz=\$(getprop persist.sys.timezone 2>/dev/null)\"")
+        val ok = code == 0 && out.contains("uid=")
+        val cleanOut = out.replace("\n", " | ").take(180)
+        val uid = _state.value.uid
+        val ver = _state.value.serverVersion
+        val modeLabel = if (uid == 0) "Root (UID 0)" else "Shell (UID $uid)"
+        _state.value = _state.value.copy(
+            shellVerified = ok,
+            lastVerifyOutput = cleanOut,
+            statusText = if (ok) "Shizuku Verified | $modeLabel (v$ver)" else "Shizuku Shell Check Failed (exit=$code)"
+        )
+        PilotCoordinator.addDeepLog(
+            source = "Shizuku",
+            level = if (ok) "INFO" else "ERROR",
+            tag = "SHIZUKU_VERIFY",
+            message = if (ok) "Shell verified OK: $cleanOut" else "Shell verify failed (exit=$code): $cleanOut",
+            details = mapOf("exitCode" to code.toString(), "output" to cleanOut)
+        )
+        ok to cleanOut
     }
 
     suspend fun exec(command: String): Pair<Int, String> = withContext(Dispatchers.IO) {
@@ -175,12 +262,6 @@ object OmniShizukuBridge {
         }
     }
 
-    /**
-     * Prepares Pixel 9 network & stealth state via OmniShizuku without errors:
-     * - Pauses Private DNS (prevents DoT bypassing Evoni proxy)
-     * - Syncs system timezone & mock fused GPS location to the US/CA exit IP (optional)
-     * - If UID == 0, optionally syncs system timezone property cleanly
-     */
     suspend fun applyStealthEnvironment(
         timezone: String,
         lat: Double?,
@@ -188,11 +269,10 @@ object OmniShizukuBridge {
         onLog: (String) -> Unit
     ) {
         if (shellService == null) {
-            onLog("OmniShizuku inactive -> using full WebView-level stealth only")
+            onLog("Shizuku inactive -> using full WebView-level stealth only")
             return
         }
 
-        // 1. Save & disable Private DNS to eliminate DNS leaks outside proxy
         if (savedPrivateDnsMode == null) {
             val (_, modeOut) = exec("settings get global private_dns_mode 2>/dev/null")
             val (_, specOut) = exec("settings get global private_dns_specifier 2>/dev/null")
@@ -202,27 +282,27 @@ object OmniShizukuBridge {
             savedAutoTz = tzOut.takeIf { it.isNotBlank() && it != "null" } ?: "1"
         }
 
-        val (dnsCode, _) = exec("settings put global private_dns_mode off >/dev/null 2>&1")
+        val (dnsCode, dnsOut) = exec("settings put global private_dns_mode off 2>&1")
         if (dnsCode == 0) {
-            onLog("OmniShizuku: Private DNS paused (zero DNS leak)")
+            onLog("Private DNS paused (zero DNS leak)")
+        } else {
+            PilotCoordinator.addDeepLog("Shizuku", "WARN", "SHIZUKU", "Private DNS pause exit=$dnsCode: $dnsOut")
         }
 
-        // 2. Align timezone if valid IANA US/CA timezone
         val safeTz = timezone.replace(Regex("[^A-Za-z0-9_/+-]"), "")
         if (safeTz.startsWith("America/") || safeTz.startsWith("Pacific/")) {
             val cmd = "settings put global auto_time_zone 0 >/dev/null 2>&1 || true; " +
                 "service call alarm 3 s16 $safeTz >/dev/null 2>&1 || true"
             exec(cmd)
-            onLog("OmniShizuku: System TZ aligned -> $safeTz")
+            onLog("System TZ aligned -> $safeTz")
         }
 
-        // 3. Mock fused GPS to proxy US/CA city coordinates (fails silently if blocked by policy)
         if (lat != null && lon != null && lat != 0.0 && lon != 0.0) {
             val gpsCmd = "cmd location providers add-test-provider fused --requiresNetwork --powerRequirement 1 --accuracy 1 >/dev/null 2>&1 || true; " +
                 "cmd location providers set-test-provider-enabled fused true >/dev/null 2>&1 || true; " +
                 "cmd location providers set-test-provider-location fused --location $lat,$lon >/dev/null 2>&1 || true"
             exec(gpsCmd)
-            onLog("OmniShizuku: Mock GPS synced -> ${"%.3f".format(lat)}, ${"%.3f".format(lon)}")
+            onLog("Mock GPS synced -> ${"%.3f".format(lat)}, ${"%.3f".format(lon)}")
         }
     }
 
@@ -241,6 +321,6 @@ object OmniShizukuBridge {
             savedAutoTz = null
         }
         exec("cmd location providers remove-test-provider fused >/dev/null 2>&1 || true")
-        onLog("OmniShizuku: Restored Private DNS, Auto-TZ & GPS")
+        onLog("Restored Private DNS, Auto-TZ & GPS")
     }
 }

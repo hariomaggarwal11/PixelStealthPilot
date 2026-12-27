@@ -10,13 +10,13 @@ enum class ProxyProtocol {
 enum class GeoRegionMode(val label: String) {
     US_ONLY("USA Only"),
     CA_ONLY("Canada Only"),
-    US_AND_CA("USA + Canada Mix")
+    US_AND_CA("USA + CA Mix")
 }
 
 enum class SessionFormatMode(val label: String) {
-    PASSWORD_SUFFIX("Evoni/Evomi Password Suffix"),
-    USERNAME_SUFFIX("Username Suffix"),
-    CUSTOM("Custom Template")
+    PASSWORD_SUFFIX("Evomi Locked"),
+    USERNAME_SUFFIX("User Suffix"),
+    CUSTOM("Custom")
 }
 
 data class EvoniConfig(
@@ -26,7 +26,7 @@ data class EvoniConfig(
     val port: Int = 1000,
     val protocol: ProxyProtocol = ProxyProtocol.HTTP,
     val sessionFormat: SessionFormatMode = SessionFormatMode.PASSWORD_SUFFIX,
-    val customTemplate: String = "{PASS}_country-{CC}_session-{SID}_lifetime-30",
+    val customTemplate: String = "{PASS}_country-{CC}_lockedsession-{SID}",
     val geoMode: GeoRegionMode = GeoRegionMode.US_AND_CA,
     val targetUrls: String = "https://www.figmentdesk.cv",
     val tabCount: Int = 2,
@@ -49,7 +49,8 @@ data class EvoniConfig(
         val ccLower = countryCode.lowercase()
         return when (sessionFormat) {
             SessionFormatMode.PASSWORD_SUFFIX -> {
-                evoniId.trim() to "${password.trim()}_country-${ccUpper}_session-${sessionId}_lifetime-30"
+                // Evomi strict locked session: binds session to 1 fixed IP (never swaps mid-session)
+                evoniId.trim() to "${password.trim()}_country-${ccUpper}_lockedsession-${sessionId}"
             }
             SessionFormatMode.USERNAME_SUFFIX -> {
                 "${evoniId.trim()}-country-${ccLower}-session-${sessionId}" to password.trim()
@@ -93,13 +94,16 @@ data class TabProxyAssignment(
     val latencyMs: Long
 )
 
+/**
+ * Generates strictly 8-character alphanumeric session IDs (t1xxxxxx) matching Evomi's 6-10 char spec.
+ */
 object SessionIdGenerator {
     private val rng = SecureRandom()
     private val alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
 
     fun next(tabIndex: Int): String {
-        val sb = StringBuilder("p9t${tabIndex}")
-        repeat(8) {
+        val sb = StringBuilder("t${tabIndex}")
+        repeat(6) {
             sb.append(alphabet[rng.nextInt(alphabet.length)])
         }
         return sb.toString()

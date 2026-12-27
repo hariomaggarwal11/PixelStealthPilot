@@ -1,17 +1,22 @@
-﻿package com.pixelstealth.pilot.worker
+package com.pixelstealth.pilot.worker
 
 import android.annotation.SuppressLint
 import android.app.Service
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.http.SslError
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.view.View
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
@@ -26,16 +31,9 @@ import com.pixelstealth.pilot.spoof.DeviceSpoofDatabase
 import com.pixelstealth.pilot.spoof.SpoofDeviceProfile
 import com.pixelstealth.pilot.spoof.StealthScriptBuilder
 import com.pixelstealth.pilot.workflow.VisitWorkflowBuilder
+import org.json.JSONObject
 import java.security.SecureRandom
 
-/**
- * Isolated per-tab WebView process (:tab1..:tab4).
- * Each process owns:
- * - Its own WebView data directory (isolated cookies, localStorage, IndexedDB, cache)
- * - Its own ProxyController override bound strictly to 127.0.0.1:<localProxyPort> (fail-closed)
- * - Pre-document stealth JS via WebViewCompat.addDocumentStartJavaScript()
- * - Independent randomized workflow execution & destination dwell tracking
- */
 abstract class BaseTabWorkerService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -53,6 +51,8 @@ abstract class BaseTabWorkerService : Service() {
     private var currentDwellMaxSec: Int = 26
     private var isTaskActive: Boolean = false
     private var hasRedirectedToDest: Boolean = false
+    private var stealthAudited: Boolean = false
+    private var cycleStartMs: Long = 0L
     private var currentStealthScript: String = ""
 
     private val binder = object : ITabWorker.Stub() {
@@ -97,15 +97,11 @@ abstract class BaseTabWorkerService : Service() {
         }
 
         override fun stopTask() {
-            mainHandler.post {
-                stopActiveSession()
-            }
+            mainHandler.post { stopActiveSession() }
         }
 
         override fun clearSessionData() {
-            mainHandler.post {
-                wipeWebViewStorage()
-            }
+            mainHandler.post { wipeWebViewStorage() }
         }
     }
 
@@ -127,7 +123,7 @@ abstract class BaseTabWorkerService : Service() {
             existing
         } else {
             WebView(applicationContext).apply {
-                webChromeClient = WebChromeClient()
+                webChromeClient = createDeepChromeClient()
                 webViewClient = createStealthWebViewClient()
                 webView = this
             }
@@ -153,7 +149,6 @@ abstract class BaseTabWorkerService : Service() {
             userAgentString = profile.userAgent
             setSupportMultipleWindows(false)
             if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
-                // Prevents Android WebView from leaking X-Requested-With: com.pixelstealth.pilot
                 WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet())
             }
         }
@@ -161,6 +156,29 @@ abstract class BaseTabWorkerService : Service() {
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
         return wv
+    }
+
+    private fun createDeepChromeClient(): WebChromeClient = object : WebChromeClient() {
+        override fun onConsoleMessage(cm: ConsoleMessage?): Boolean {
+            if (cm != null && isTaskActive) {
+                val lvl = when (cm.messageLevel()) {
+                    ConsoleMessage.MessageLevel.ERROR -> "ERROR"
+                    ConsoleMessage.MessageLevel.WARNING -> "WARN"
+                    else -> null
+                }
+                if (lvl != null) {
+                    val msg = cm.message().orEmpty().take(220)
+                    val src = cm.sourceId().orEmpty().take(120)
+                    notifyDeepLog(
+                        level = lvl,
+                        tag = "JS_CONSOLE",
+                        msg = "$msg (line ${cm.lineNumber()})",
+                        details = mapOf("source" to src, "line" to cm.lineNumber().toString())
+                    )
+                }
+            }
+            return super.onConsoleMessage(cm)
+        }
     }
 
     private fun launchTabSession(
@@ -187,6 +205,8 @@ abstract class BaseTabWorkerService : Service() {
         currentDwellMinSec = dwellMinSec
         currentDwellMaxSec = dwellMaxSec
         hasRedirectedToDest = false
+        stealthAudited = false
+        cycleStartMs = System.currentTimeMillis()
         isTaskActive = true
         currentLandingHost = runCatching {
             android.net.Uri.parse(targetUrl).host.orEmpty().lowercase().removePrefix("www.")
@@ -206,15 +226,25 @@ abstract class BaseTabWorkerService : Service() {
             locale = locale
         )
 
-        // Remove old document-start script and install new one BEFORE any network request
         runCatching { docStartHandler?.remove() }
         docStartHandler = null
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             docStartHandler = WebViewCompat.addDocumentStartJavaScript(wv, currentStealthScript, setOf("*"))
-            notifyLog("STEALTH", "Pre-DOM stealth armed (${profile.displayName} Â· $timezone Â· $locale)")
+            notifyDeepLog(
+                level = "INFO",
+                tag = "STEALTH",
+                msg = "Pre-DOM stealth armed (${profile.displayName} | $timezone | $locale)",
+                details = mapOf(
+                    "device" to profile.displayName,
+                    "model" to profile.model,
+                    "gpu" to profile.gpuRenderer,
+                    "tz" to timezone,
+                    "locale" to locale,
+                    "sessionId" to sessionId
+                )
+            )
         }
 
-        // Bind process-wide ProxyController strictly to this tab's Evoni loopback bridge (fail-closed)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
             val proxyConfig = ProxyConfig.Builder()
                 .addProxyRule("http://127.0.0.1:$localProxyPort")
@@ -230,12 +260,24 @@ abstract class BaseTabWorkerService : Service() {
                         "Accept-Language" to "$locale,en;q=0.9"
                     )
                     notifyState("LOADING", "Opening $targetUrl via $exitIp ($countryCode)")
-                    notifyLog("PROXY", "Bound 127.0.0.1:$localProxyPort -> $exitIp [$countryCode] Â· Ref: $referer")
+                    notifyDeepLog(
+                        level = "INFO",
+                        tag = "PROXY",
+                        msg = "Bound 127.0.0.1:$localProxyPort -> $exitIp [$countryCode] | Ref: $referer",
+                        details = mapOf(
+                            "localPort" to localProxyPort.toString(),
+                            "exitIp" to exitIp,
+                            "country" to countryCode,
+                            "referer" to referer,
+                            "targetUrl" to targetUrl
+                        )
+                    )
                     wv.loadUrl(targetUrl, headers)
                 }
             )
         } else {
-            notifyState("ERROR", "WebView PROXY_OVERRIDE unsupported on this WebView version")
+            notifyDeepLog("ERROR", "WEBVIEW", "PROXY_OVERRIDE unsupported on this WebView")
+            notifyState("ERROR", "WebView PROXY_OVERRIDE unsupported")
         }
     }
 
@@ -243,19 +285,32 @@ abstract class BaseTabWorkerService : Service() {
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
             super.onPageStarted(view, url, favicon)
             if (!isTaskActive || view == null) return
-            // Reinforce stealth script immediately on navigation start
             if (currentStealthScript.isNotBlank()) {
                 view.evaluateJavascript(currentStealthScript, null)
             }
             val safeUrl = url.orEmpty()
             notifyUrl(safeUrl)
+            val elapsedMs = System.currentTimeMillis() - cycleStartMs
             val host = runCatching {
                 android.net.Uri.parse(safeUrl).host.orEmpty().lowercase().removePrefix("www.")
             }.getOrDefault("")
+
+            notifyDeepLog(
+                level = "DEBUG",
+                tag = "URL_NAV",
+                msg = "Nav (+${elapsedMs}ms) -> $safeUrl",
+                details = mapOf("url" to safeUrl, "host" to host, "elapsedMs" to elapsedMs.toString())
+            )
+
             if (currentLandingHost.isNotBlank() && host.isNotBlank() && host != currentLandingHost && !host.endsWith(".$currentLandingHost")) {
                 hasRedirectedToDest = true
                 notifyState("REDIRECTED", "Destination reached: $host")
-                notifyLog("CTA", "Redirected to destination -> $safeUrl")
+                notifyDeepLog(
+                    level = "INFO",
+                    tag = "CTA",
+                    msg = "Redirected to destination -> $safeUrl",
+                    details = mapOf("destHost" to host, "destUrl" to safeUrl, "elapsedMs" to elapsedMs.toString())
+                )
             }
         }
 
@@ -265,7 +320,11 @@ abstract class BaseTabWorkerService : Service() {
             val safeUrl = url.orEmpty()
             if (safeUrl.isBlank() || safeUrl == "about:blank") return
 
-            // Schedule randomized visit workflow with slight natural settle delay
+            if (!stealthAudited) {
+                stealthAudited = true
+                runStealthSelfAudit(view)
+            }
+
             val settleMs = 900L + rng.nextInt(1400)
             mainHandler.postDelayed({
                 if (!isTaskActive) return@postDelayed
@@ -281,18 +340,22 @@ abstract class BaseTabWorkerService : Service() {
                     if (cleaned.startsWith("started:")) {
                         val persona = cleaned.removePrefix("started:")
                         notifyState("BROWSING", "Persona: $persona")
-                        notifyLog("FLOW", "Started randomized workflow -> $persona")
+                        notifyDeepLog(
+                            level = "INFO",
+                            tag = "FLOW",
+                            msg = "Started randomized workflow -> $persona",
+                            details = mapOf("persona" to persona, "url" to safeUrl)
+                        )
                     } else if (cleaned == "dest_dwell") {
                         notifyState("DWELLING", "Reading destination page...")
-                        notifyLog("DWELL", "Natural dwell active on destination")
+                        notifyDeepLog("INFO", "DWELL", "Natural dwell active on destination", mapOf("url" to safeUrl))
                         scheduleCycleFinish()
                     } else if (cleaned.isNotBlank() && cleaned != "null") {
-                        notifyLog("JS", cleaned.take(100))
+                        notifyDeepLog("DEBUG", "JS", cleaned.take(140))
                     }
                 }
             }, settleMs)
 
-            // Safety fallback if workflow doesn't redirect (e.g., browse-only session)
             val maxWaitMs = ((currentDwellMaxSec + 28).coerceAtLeast(35)) * 1000L
             mainHandler.postDelayed({
                 if (isTaskActive && !hasRedirectedToDest) {
@@ -307,17 +370,132 @@ abstract class BaseTabWorkerService : Service() {
             error: WebResourceError?
         ) {
             super.onReceivedError(view, request, error)
-            if (request?.isForMainFrame == true && isTaskActive) {
-                val msg = error?.description?.toString() ?: "network_error"
-                notifyLog("ERR", "Main frame error: $msg")
-                notifyState("ERROR", "Load failed: $msg")
+            if (!isTaskActive) return
+            val isMain = request?.isForMainFrame == true
+            val code = error?.errorCode ?: -1
+            val desc = error?.description?.toString() ?: "network_error"
+            val reqUrl = request?.url?.toString().orEmpty().take(180)
+            notifyDeepLog(
+                level = if (isMain) "ERROR" else "WARN",
+                tag = "NET_ERR",
+                msg = "${if (isMain) "MAIN" else "SUB"} error ($code): $desc -> $reqUrl",
+                details = mapOf(
+                    "isMainFrame" to isMain.toString(),
+                    "errorCode" to code.toString(),
+                    "description" to desc,
+                    "url" to reqUrl
+                )
+            )
+            if (isMain) {
+                notifyState("ERROR", "Load failed ($code): $desc")
             }
+        }
+
+        override fun onReceivedHttpError(
+            view: WebView?,
+            request: WebResourceRequest?,
+            errorResponse: WebResourceResponse?
+        ) {
+            super.onReceivedHttpError(view, request, errorResponse)
+            if (!isTaskActive) return
+            val isMain = request?.isForMainFrame == true
+            val status = errorResponse?.statusCode ?: 0
+            val reason = errorResponse?.reasonPhrase.orEmpty()
+            val reqUrl = request?.url?.toString().orEmpty().take(180)
+            if (isMain || status >= 400) {
+                notifyDeepLog(
+                    level = if (isMain) "ERROR" else "WARN",
+                    tag = "HTTP_ERR",
+                    msg = "HTTP $status $reason (${if (isMain) "MAIN" else "SUB"}) -> $reqUrl",
+                    details = mapOf(
+                        "statusCode" to status.toString(),
+                        "reason" to reason,
+                        "isMainFrame" to isMain.toString(),
+                        "url" to reqUrl
+                    )
+                )
+            }
+        }
+
+        override fun onReceivedSslError(
+            view: WebView?,
+            handler: SslErrorHandler?,
+            error: SslError?
+        ) {
+            val primary = error?.primaryError ?: -1
+            val errUrl = error?.url.orEmpty().take(180)
+            notifyDeepLog(
+                level = "ERROR",
+                tag = "SSL_ERR",
+                msg = "SSL error (code=$primary) -> $errUrl",
+                details = mapOf("primaryError" to primary.toString(), "url" to errUrl)
+            )
+            handler?.cancel()
+            notifyState("ERROR", "SSL handshake failed ($primary)")
+        }
+
+        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+            val crashed = detail?.didCrash() == true
+            notifyDeepLog(
+                level = "ERROR",
+                tag = "RENDERER",
+                msg = "WebView renderer gone (didCrash=$crashed)",
+                details = mapOf("didCrash" to crashed.toString())
+            )
+            runCatching { webView?.destroy() }
+            webView = null
+            notifyState("ERROR", "WebView renderer crashed/OOM")
+            return true
+        }
+    }
+
+    private fun runStealthSelfAudit(view: WebView) {
+        val auditJs = """
+            (function(){
+              try {
+                var gl = document.createElement('canvas').getContext('webgl');
+                var dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+                var gpu = (gl && dbg) ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : 'none';
+                return JSON.stringify({
+                  wd: !!navigator.webdriver,
+                  tz: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+                  off: new Date().getTimezoneOffset(),
+                  lang: navigator.language,
+                  mem: navigator.deviceMemory || 0,
+                  cores: navigator.hardwareConcurrency || 0,
+                  scr: screen.width + 'x' + screen.height + '@' + window.devicePixelRatio,
+                  gpu: String(gpu),
+                  uaTail: navigator.userAgent.slice(-42)
+                });
+              } catch(e) { return JSON.stringify({ err: String(e) }); }
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(auditJs) { raw ->
+            if (!isTaskActive || raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
+            val unescaped = runCatching {
+                JSONObject("{\"v\":$raw}").optString("v")
+            }.getOrDefault(raw)
+            val details = mutableMapOf<String, String>()
+            runCatching {
+                val obj = JSONObject(unescaped)
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    details[k] = obj.optString(k)
+                }
+            }
+            notifyDeepLog(
+                level = "DEBUG",
+                tag = "STEALTH_AUDIT",
+                msg = "DOM audit: wd=${details["wd"]} | tz=${details["tz"]} | gpu=${details["gpu"]} | scr=${details["scr"]}",
+                details = details
+            )
         }
     }
 
     private fun scheduleCycleFinish() {
         val dwellSec = currentDwellMinSec + rng.nextInt((currentDwellMaxSec - currentDwellMinSec).coerceAtLeast(1) + 1)
-        notifyLog("DWELL", "Holding destination for ${dwellSec}s before rotating IP/Session")
+        notifyDeepLog("INFO", "DWELL", "Holding destination for ${dwellSec}s before rotating IP/Session")
         mainHandler.postDelayed({
             if (isTaskActive) {
                 notifyState("CYCLE_DONE", "Completed (${dwellSec}s dwell)")
@@ -366,8 +544,14 @@ abstract class BaseTabWorkerService : Service() {
         runCatching { callback?.onStateChanged(currentTabIndex, status, detail) }
     }
 
-    private fun notifyLog(tag: String, msg: String) {
-        runCatching { callback?.onLog(currentTabIndex, tag, msg) }
+    private fun notifyDeepLog(
+        level: String,
+        tag: String,
+        msg: String,
+        details: Map<String, String> = emptyMap()
+    ) {
+        val json = if (details.isEmpty()) "" else JSONObject(details).toString()
+        runCatching { callback?.onDeepLog(currentTabIndex, level, tag, msg, json) }
     }
 
     private fun notifyUrl(url: String) {

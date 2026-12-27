@@ -18,24 +18,20 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Per-tab local loopback HTTP/CONNECT proxy server (127.0.0.1:<port>).
- * Automatically authenticates upstream to Evoni (HTTP CONNECT or SOCKS5 RFC 1928/1929)
- * using the tab's dedicated sticky Session ID & US/CA geo credentials.
- * Because each tab worker runs in its own isolated Android process with its own loopback port,
- * every tab gets an independent USA/Canada IP address and zero cross-tab leakage.
- */
 class LocalProxyBridge(
     val tabIndex: Int,
     private val upstreamHost: String,
     private val upstreamPort: Int,
     private val protocol: ProxyProtocol,
     private val upstreamUser: String,
-    private val upstreamPass: String
+    private val upstreamPass: String,
+    private val onProxyError: ((target: String, error: String) -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val running = AtomicBoolean(false)
+    private val lastErrorLogMs = AtomicLong(0L)
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
 
@@ -71,8 +67,18 @@ class LocalProxyBridge(
         scope.cancel()
     }
 
+    private fun reportProxyError(target: String, err: Throwable) {
+        val now = System.currentTimeMillis()
+        val prev = lastErrorLogMs.get()
+        if (now - prev >= 1200L && lastErrorLogMs.compareAndSet(prev, now)) {
+            val detail = "${err.javaClass.simpleName}: ${err.message ?: "unknown"}"
+            runCatching { onProxyError?.invoke(target, detail) }
+        }
+    }
+
     private fun handleClient(client: Socket) {
         var upstream: Socket? = null
+        var targetLabel = "unknown"
         try {
             client.soTimeout = 25_000
             client.tcpNoDelay = true
@@ -89,6 +95,7 @@ class LocalProxyBridge(
             val method = parts[0].uppercase()
             val target = parts[1]
             val version = parts[2]
+            targetLabel = "$method $target"
 
             if (method == "CONNECT") {
                 val hostPort = parseHostPort(target, 443) ?: return
@@ -130,7 +137,10 @@ class LocalProxyBridge(
                     relayBidirectional(client, clientIn, clientOut, upstream, upIn)
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (running.get()) {
+                reportProxyError(targetLabel, t)
+            }
             runCatching {
                 client.getOutputStream().write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n".toByteArray())
             }
@@ -168,7 +178,7 @@ class LocalProxyBridge(
         val statusLine = String(respBytes, Charsets.ISO_8859_1).lineSequence().firstOrNull().orEmpty()
         if (!statusLine.contains(" 200")) {
             up.close()
-            throw IllegalStateException("Evoni CONNECT rejected: $statusLine")
+            throw IllegalStateException("Evomi CONNECT rejected: $statusLine")
         }
         return up
     }
@@ -204,7 +214,7 @@ class LocalProxyBridge(
                 val authResp = readExact(input, 2)
                 if (authResp[1] != 0x00.toByte()) {
                     up.close()
-                    throw IllegalStateException("Evoni SOCKS5 auth failed")
+                    throw IllegalStateException("Evomi SOCKS5 auth failed")
                 }
             }
             else -> {
@@ -213,7 +223,6 @@ class LocalProxyBridge(
             }
         }
 
-        // Send CONNECT using ATYP=DOMAIN (0x03) so DNS resolves remotely at Evoni US/CA exit
         val hostBytes = destHost.toByteArray(Charsets.ISO_8859_1)
         val reqBuf = ByteArrayOutputStream()
         reqBuf.write(0x05)
