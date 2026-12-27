@@ -1,4 +1,4 @@
-package com.pixelstealth.pilot.shizuku
+﻿package com.pixelstealth.pilot.shizuku
 
 import android.content.Context
 import android.os.Process
@@ -24,8 +24,7 @@ class ShizukuShellUserService : IShizukuShellService.Stub {
     override fun getUid(): Int = Process.myUid()
 
     override fun exec(command: String?): String {
-        if (command.isNullOrBlank()) return "EXIT:0
-"
+        if (command.isNullOrBlank()) return "EXIT:0\n"
         return try {
             val pb = ProcessBuilder("sh", "-c", command)
             pb.redirectErrorStream(true)
@@ -33,15 +32,12 @@ class ShizukuShellUserService : IShizukuShellService.Stub {
             val finished = proc.waitFor(8, TimeUnit.SECONDS)
             if (!finished) {
                 proc.destroyForcibly()
-                return "EXIT:124
-TIMEOUT"
+                return "EXIT:124\nTIMEOUT"
             }
             val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
-            "EXIT:${proc.exitValue()}
-$out"
+            "EXIT:${proc.exitValue()}\n$out"
         } catch (e: Throwable) {
-            "EXIT:1
-${e.message ?: "exec_error"}"
+            "EXIT:1\n${e.message ?: "exec_error"}"
         }
     }
 }

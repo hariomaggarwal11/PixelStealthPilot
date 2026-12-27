@@ -1,4 +1,4 @@
-package com.pixelstealth.pilot.shizuku
+﻿package com.pixelstealth.pilot.shizuku
 
 import android.content.ComponentName
 import android.content.Context
@@ -48,7 +48,7 @@ object OmniShizukuBridge {
                 permissionGranted = true,
                 serviceBound = true,
                 uid = uid,
-                statusText = "OmniShizuku Ready · $modeLabel"
+                statusText = "OmniShizuku Ready Â· $modeLabel"
             )
         }
 
@@ -134,7 +134,7 @@ object OmniShizukuBridge {
                 permissionGranted = true,
                 serviceBound = shellService != null,
                 uid = uid,
-                statusText = if (shellService != null) "OmniShizuku Ready · $modeLabel" else "Binding OmniShizuku ($modeLabel)..."
+                statusText = if (shellService != null) "OmniShizuku Ready Â· $modeLabel" else "Binding OmniShizuku ($modeLabel)..."
             )
         } else {
             _state.value = ShizukuBridgeState(
@@ -142,7 +142,7 @@ object OmniShizukuBridge {
                 permissionGranted = false,
                 serviceBound = false,
                 uid = uid,
-                statusText = "OmniShizuku active · Tap to grant permission"
+                statusText = "OmniShizuku active Â· Tap to grant permission"
             )
         }
     }
@@ -163,8 +163,7 @@ object OmniShizukuBridge {
         val svc = shellService ?: return@withContext (-1 to "Shizuku service not bound")
         return@withContext try {
             val raw = svc.exec(command).orEmpty()
-            val firstNl = raw.indexOf('
-')
+            val firstNl = raw.indexOf('\n')
             if (firstNl > 0 && raw.startsWith("EXIT:")) {
                 val code = raw.substring(5, firstNl).trim().toIntOrNull() ?: 1
                 code to raw.substring(firstNl + 1).trim()
@@ -209,7 +208,7 @@ object OmniShizukuBridge {
         }
 
         // 2. Align timezone if valid IANA US/CA timezone
-        val safeTz = timezone.replace(Regex("[^A-Za-z0-9_/+\-]"), "")
+        val safeTz = timezone.replace(Regex("[^A-Za-z0-9_/+-]"), "")
         if (safeTz.startsWith("America/") || safeTz.startsWith("Pacific/")) {
             val cmd = "settings put global auto_time_zone 0 >/dev/null 2>&1 || true; " +
                 "service call alarm 3 s16 $safeTz >/dev/null 2>&1 || true"
