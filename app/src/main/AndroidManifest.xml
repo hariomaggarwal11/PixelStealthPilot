@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <application
+        android:name=".PixelStealthApp"
+        android:allowBackup="false"
+        android:label="PixelStealth Pilot"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.PixelStealthPilot"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".service.PilotForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- 4 Process-Isolated WebView Workers (independent cookies, cache, storage & proxy per tab) -->
+        <service
+            android:name=".worker.TabWorkerService1"
+            android:exported="false"
+            android:process=":tab1" />
+        <service
+            android:name=".worker.TabWorkerService2"
+            android:exported="false"
+            android:process=":tab2" />
+        <service
+            android:name=".worker.TabWorkerService3"
+            android:exported="false"
+            android:process=":tab3" />
+        <service
+            android:name=".worker.TabWorkerService4"
+            android:exported="false"
+            android:process=":tab4" />
+    </application>
+</manifest>

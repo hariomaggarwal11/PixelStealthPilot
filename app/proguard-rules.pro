@@ -1,0 +1,4 @@
+-keep class com.pixelstealth.pilot.shizuku.ShizukuShellUserService { *; }
+-keep class com.pixelstealth.pilot.shizuku.IShizukuShellService** { *; }
+-keep class com.pixelstealth.pilot.worker.ITabWorker** { *; }
+-keep class com.pixelstealth.pilot.worker.ITabWorkerCallback** { *; }
