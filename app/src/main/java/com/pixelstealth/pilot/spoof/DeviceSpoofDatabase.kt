@@ -1,5 +1,8 @@
 package com.pixelstealth.pilot.spoof
 
+import android.content.Context
+import android.webkit.WebSettings
+import androidx.webkit.WebViewCompat
 import org.json.JSONObject
 import java.security.SecureRandom
 
@@ -22,6 +25,16 @@ data class SpoofDeviceProfile(
 
     val userAgent: String
         get() = "Mozilla/5.0 (Linux; Android $androidVersion; $model) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVersion Mobile Safari/537.36"
+
+    /**
+     * Dynamically aligns the spoofed profile's Chrome version with the device's real installed
+     * WebView Chromium engine so UA, JS userAgentData, HTTP Sec-CH-UA, and TLS/JA4 match 100%.
+     */
+    fun withSyncedChromeVersion(realVersion: String?): SpoofDeviceProfile {
+        val raw = realVersion?.trim().orEmpty()
+        val exact = Regex("""\d+\.\d+\.\d+\.\d+""").find(raw)?.value
+        return if (exact != null) copy(chromeVersion = exact) else this
+    }
 
     fun toJson(): String = JSONObject().apply {
         put("id", id)
@@ -61,9 +74,6 @@ data class SpoofDeviceProfile(
     }
 }
 
-/**
- * Curated North American (US & CA) Android device pool adapted from AutoPilot's spoofing database.
- */
 object DeviceSpoofDatabase {
     private val rng = SecureRandom()
 
@@ -99,5 +109,16 @@ object DeviceSpoofDatabase {
     fun pickRandomExcluding(excludedIds: Set<String>): SpoofDeviceProfile {
         val pool = profiles.filterNot { it.id in excludedIds }.ifEmpty { profiles }
         return pool[rng.nextInt(pool.size)]
+    }
+
+    fun detectInstalledWebViewChromeVersion(context: Context): String? {
+        val pkgVer = runCatching {
+            WebViewCompat.getCurrentWebViewPackage(context)?.versionName
+        }.getOrNull()
+        val fromPkg = pkgVer?.let { Regex("""\d+\.\d+\.\d+\.\d+""").find(it)?.value }
+        if (fromPkg != null) return fromPkg
+
+        val defaultUa = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull().orEmpty()
+        return Regex("""Chrome/(\d+\.\d+\.\d+\.\d+)""").find(defaultUa)?.groupValues?.getOrNull(1)
     }
 }

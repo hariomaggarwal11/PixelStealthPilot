@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
+import java.io.File
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -69,16 +70,20 @@ data class EngineMetrics(
     val totalRedirects: Int = 0,
     val ipLockedOk: Int = 0,
     val ipDriftCount: Int = 0,
+    val deepCleanCount: Int = 0,
+    val nativeTouchCount: Int = 0,
     val errorCount: Int = 0,
     val warnCount: Int = 0
 )
 
 object PilotCoordinator {
+    private const val IP_COOLDOWN_MS = 30L * 60L * 1000L // 30-minute IP reuse cooldown
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val rng = SecureRandom()
     private val ipMutex = Mutex()
     private val logSeq = AtomicLong(0L)
     private val activeIps = ConcurrentHashMap<Int, String>()
+    private val recentIps = ConcurrentHashMap<String, Long>()
     private val activeDeviceIds = ConcurrentHashMap<Int, String>()
     private val bridges = ConcurrentHashMap<Int, LocalProxyBridge>()
     private val workers = ConcurrentHashMap<Int, ITabWorker>()
@@ -139,10 +144,14 @@ object PilotCoordinator {
             detailsJson: String?
         ) {
             val map = parseDetailsJson(detailsJson)
+            val normTag = tag.orEmpty().ifBlank { "LOG" }
+            if (normTag == "NATIVE_TOUCH" && (map["touchTrusted"] == "true" || map["clickTrusted"] == "true")) {
+                _metrics.value = _metrics.value.copy(nativeTouchCount = _metrics.value.nativeTouchCount + 1)
+            }
             addDeepLog(
                 source = "Tab $tabIndex",
                 level = level.orEmpty().ifBlank { "INFO" },
-                tag = tag.orEmpty().ifBlank { "LOG" },
+                tag = normTag,
                 message = message.orEmpty(),
                 details = map
             )
@@ -203,11 +212,13 @@ object PilotCoordinator {
                     }
                 },
                 onFailure = { err ->
+                    // Ignore bridge-closed errors when tab already exited on main-frame error
+                    if (bridges[tabIndex] == null || activeIps[tabIndex] == null) return@fold
                     addDeepLog(
                         source = "Tab $tabIndex",
                         level = "WARN",
                         tag = "IP_CHECK",
-                        message = "Post-redirect IP check failed (hard lock blocked swap): ${err.message}",
+                        message = "Post-redirect IP check failed: ${err.message}",
                         details = mapOf("startIp" to startIp, "error" to (err.message ?: "unknown"))
                     )
                 }
@@ -231,13 +242,14 @@ object PilotCoordinator {
             source = "Core",
             level = "INFO",
             tag = "START",
-            message = "Launching ${config.tabCount} isolated tab(s) | Geo: ${config.geoMode.label} | Format: ${config.sessionFormat.label}",
+            message = "Launching ${config.tabCount} isolated tab(s) [v4 Hardened] | Geo: ${config.geoMode.label} | Format: ${config.sessionFormat.label}",
             details = mapOf(
                 "tabCount" to config.tabCount.toString(),
                 "geoMode" to config.geoMode.name,
                 "protocol" to config.protocol.name,
                 "sessionFormat" to config.sessionFormat.name,
-                "workflowMode" to config.workflowMode
+                "workflowMode" to config.workflowMode,
+                "ipCooldownMin" to "30"
             )
         )
 
@@ -261,16 +273,13 @@ object PilotCoordinator {
     fun stopAll(context: Context) {
         if (!_running.value) return
         _running.value = false
-        addDeepLog("Core", "INFO", "STOP", "Stopping all tabs & tearing down Evoni proxy bridges...")
+        addDeepLog("Core", "INFO", "STOP", "Stopping all tabs, terminating worker PIDs & wiping disk profiles...")
 
         tabJobs.values.forEach { it.cancel() }
         tabJobs.clear()
 
-        workers.forEach { (idx, w) ->
-            runCatching { w.stopTask() }
-            runCatching { w.clearSessionData() }
-            updateTab(idx) { it.copy(status = "IDLE", detail = "Stopped") }
-        }
+        val appCtx = context.applicationContext
+        val indicesToClean = (workers.keys + connections.keys + (1..4)).toSet()
         bridges.values.forEach { runCatching { it.stop() } }
         bridges.clear()
         activeIps.clear()
@@ -278,14 +287,10 @@ object PilotCoordinator {
         redirectIpChecked.clear()
         redirectCountedThisCycle.clear()
 
-        val appCtx = context.applicationContext
-        connections.forEach { (_, conn) ->
-            runCatching { appCtx.unbindService(conn) }
-        }
-        connections.clear()
-        workers.clear()
-
         scope.launch {
+            indicesToClean.forEach { idx ->
+                deepCleanAndRecycleWorker(appCtx, idx, updateIdle = true)
+            }
             OmniShizukuBridge.restoreEnvironment { msg -> addDeepLog("Shizuku", "INFO", "RESTORE", msg) }
         }
         runCatching { appCtx.stopService(Intent(appCtx, PilotForegroundService::class.java)) }
@@ -319,7 +324,7 @@ object PilotCoordinator {
                 onSuccess = { geo1 ->
                     val res2 = GeoIpVerifier.verifyViaLocalProxy(port, expectedCountry = null)
                     val ip2 = res2.getOrNull()?.ip ?: geo1.ip
-                    val lockVerdict = if (ip2 == geo1.ip) "HARD LOCKED OK" else "DRIFT ($ip2)"
+                    val lockVerdict = if (ip2 == geo1.ip) "LOCKED OK" else "DRIFT ($ip2)"
                     addDeepLog(
                         source = "ProxyTest",
                         level = if (ip2 == geo1.ip) "INFO" else "ERROR",
@@ -352,13 +357,6 @@ object PilotCoordinator {
     }
 
     private suspend fun runTabLoop(context: Context, tabIndex: Int, config: EvoniConfig) {
-        val worker = bindTabWorker(context, tabIndex)
-        if (worker == null) {
-            updateTab(tabIndex) { it.copy(status = "ERROR", detail = "Failed to bind isolated process :tab$tabIndex") }
-            addDeepLog("Tab $tabIndex", "ERROR", "IPC", "Worker bind failed for :tab$tabIndex")
-            return
-        }
-
         var cycle = 0
         val urls = config.parsedUrls()
 
@@ -368,18 +366,29 @@ object PilotCoordinator {
             redirectCountedThisCycle.remove(tabIndex)
             _metrics.value = _metrics.value.copy(totalCycles = _metrics.value.totalCycles + 1)
             val targetUrl = urls[(cycle + tabIndex - 2).mod(urls.size)]
+
             updateTab(tabIndex) {
                 it.copy(
                     status = "ALLOCATING",
-                    detail = "Assigning hard-locked US/CA Session & IP...",
+                    detail = "Cold-booting :tab$tabIndex & assigning fresh US/CA IP...",
                     ipLockStatus = "PENDING",
                     cycleCount = cycle
                 )
             }
 
+            // Cold-boot a brand-new :tabN worker process with fresh PID and empty disk directory
+            val worker = bindTabWorker(context, tabIndex)
+            if (worker == null) {
+                updateTab(tabIndex) { it.copy(status = "ERROR", detail = "Failed to cold-boot :tab$tabIndex") }
+                addDeepLog("Tab $tabIndex", "ERROR", "IPC", "Worker cold-boot bind failed for :tab$tabIndex")
+                delay(4_000L)
+                continue
+            }
+
             val allocated = allocateUniqueEvoniSession(tabIndex, config)
             if (allocated == null) {
                 updateTab(tabIndex) { it.copy(status = "RETRY", detail = "Could not verify unique US/CA IP, retrying...") }
+                deepCleanAndRecycleWorker(context, tabIndex, updateIdle = false)
                 delay(6_000L + rng.nextInt(4_000))
                 continue
             }
@@ -453,6 +462,9 @@ object PilotCoordinator {
             } catch (e: Throwable) {
                 addDeepLog("Tab $tabIndex", "ERROR", "IPC", "startTask IPC error: ${e.message}")
                 bridge.stop()
+                bridges.remove(tabIndex)
+                activeIps.remove(tabIndex)
+                deepCleanAndRecycleWorker(context, tabIndex, updateIdle = false)
                 delay(4_000)
                 continue
             }
@@ -462,34 +474,115 @@ object PilotCoordinator {
                 delay(500L)
             }
             if (signal.value == "RUNNING") {
-                addDeepLog("Tab $tabIndex", "WARN", "TIMEOUT", "Cycle #$cycle hit 95s hard cap -> rotating")
+                addDeepLog("Tab $tabIndex", "WARN", "TIMEOUT", "Cycle #$cycle hit 95s hard cap -> deep clean & rotate")
             }
 
-            runCatching { worker.stopTask() }
-            runCatching { worker.clearSessionData() }
+            // Tear down proxy bridge & execute True Zero-Trace Deep Clean (kill :tabN PID + nuke disk profile)
             bridge.stop()
             bridges.remove(tabIndex)
             activeIps.remove(tabIndex)
+            updateTab(tabIndex) { it.copy(status = "WIPING", detail = "Killing :tab$tabIndex PID & nuking disk data...") }
+            deepCleanAndRecycleWorker(context, tabIndex, updateIdle = false)
 
             if (!config.loopCycles || !_running.value) break
 
-            val cooldownSec = if (signal.value == "IP_DRIFT") 3 else (6 + rng.nextInt(15))
+            val cooldownSec = if (signal.value == "IP_DRIFT") 3 else (6 + rng.nextInt(14))
             updateTab(tabIndex) {
                 it.copy(
                     status = "COOLDOWN",
-                    detail = if (signal.value == "IP_DRIFT") "Drift aborted -> fresh IP in ${cooldownSec}s..."
-                    else "Rotating locked IP & device in ${cooldownSec}s..."
+                    detail = if (signal.value == "IP_DRIFT") "Drift aborted + deep wiped -> cold-boot in ${cooldownSec}s..."
+                    else "Deep wiped -> cold-booting fresh IP & device in ${cooldownSec}s..."
                 )
             }
             delay(cooldownSec * 1000L)
         }
     }
 
+    /**
+     * True Zero-Trace Deep Clean (no root required):
+     * 1) Sends terminateProcess() so :tabN wipes RAM (TLS tickets, HSTS, sessionStorage, SQLite locks) and exits.
+     * 2) Unbinds service connection from main process.
+     * 3) Recursively deletes app_webview_psp_tabN and all matching WebView cache/code-cache directories on disk.
+     */
+    private suspend fun deepCleanAndRecycleWorker(context: Context, tabIndex: Int, updateIdle: Boolean) {
+        val worker = workers.remove(tabIndex)
+        if (worker != null) {
+            runCatching { worker.terminateProcess() }
+        }
+        connections.remove(tabIndex)?.let { conn ->
+            runCatching { context.unbindService(conn) }
+        }
+        // Give :tabN process time to terminate and release file handles
+        delay(380L)
+
+        val (deletedEntries, freedBytes) = nukeTabWebViewDirectories(context, tabIndex)
+        if (worker != null || deletedEntries > 0) {
+            _metrics.value = _metrics.value.copy(deepCleanCount = _metrics.value.deepCleanCount + 1)
+            addDeepLog(
+                source = "Tab $tabIndex",
+                level = "INFO",
+                tag = "DEEP_CLEAN",
+                message = "Cold-boot wipe :tab$tabIndex -> PID killed + nuked $deletedEntries paths (${freedBytes / 1024} KB freed)",
+                details = mapOf(
+                    "tab" to tabIndex.toString(),
+                    "deletedPaths" to deletedEntries.toString(),
+                    "freedKb" to (freedBytes / 1024).toString()
+                )
+            )
+        }
+        if (updateIdle) {
+            updateTab(tabIndex) { it.copy(status = "IDLE", detail = "Stopped & Deep Wiped") }
+        }
+    }
+
+    private fun nukeTabWebViewDirectories(context: Context, tabIndex: Int): Pair<Int, Long> {
+        val token = "psp_tab$tabIndex"
+        val roots = linkedSetOf<File>().apply {
+            runCatching { add(context.dataDir) }
+            context.filesDir?.parentFile?.let { add(it) }
+            context.cacheDir?.let { add(it) }
+            context.codeCacheDir?.let { add(it) }
+        }
+
+        var deletedCount = 0
+        var freedBytes = 0L
+        for (root in roots) {
+            val children = runCatching { root.listFiles() }.getOrNull() ?: continue
+            for (child in children) {
+                val lowerName = child.name.lowercase(Locale.US)
+                if (lowerName.contains(token)) {
+                    val (c, b) = deleteTreeCounting(child)
+                    deletedCount += c
+                    freedBytes += b
+                }
+            }
+        }
+        return deletedCount to freedBytes
+    }
+
+    private fun deleteTreeCounting(target: File): Pair<Int, Long> {
+        var count = 0
+        var bytes = 0L
+        if (target.isDirectory) {
+            target.listFiles()?.forEach { child ->
+                val (c, b) = deleteTreeCounting(child)
+                count += c
+                bytes += b
+            }
+        } else {
+            bytes += runCatching { target.length() }.getOrDefault(0L)
+        }
+        if (runCatching { target.delete() }.getOrDefault(false)) {
+            count += 1
+        }
+        return count to bytes
+    }
+
     private suspend fun allocateUniqueEvoniSession(
         tabIndex: Int,
         config: EvoniConfig
     ): Triple<LocalProxyBridge, String, com.pixelstealth.pilot.proxy.VerifiedGeoInfo>? {
-        repeat(4) { attempt ->
+        repeat(6) { attempt ->
             val wantedCountry = config.pickCountryForTab(tabIndex + attempt)
             val sessionId = SessionIdGenerator.next(tabIndex)
             val (user, pass) = config.buildSessionCredentials(wantedCountry, sessionId)
@@ -522,20 +615,31 @@ object PilotCoordinator {
 
             val geo = geoResult.getOrNull()
             if (geo != null) {
-                val duplicate = ipMutex.withLock {
+                val now = System.currentTimeMillis()
+                val rejectReason = ipMutex.withLock {
+                    // Prune expired 30-min cooldown entries
+                    val iter = recentIps.entries.iterator()
+                    while (iter.hasNext()) {
+                        if (now - iter.next().value > IP_COOLDOWN_MS) iter.remove()
+                    }
                     val usedByOther = activeIps.any { (k, v) -> k != tabIndex && v == geo.ip }
-                    if (!usedByOther) {
-                        activeIps[tabIndex] = geo.ip
-                        false
-                    } else {
-                        true
+                    val prevTs = recentIps[geo.ip]
+                    val inCooldown = prevTs != null && (now - prevTs) < IP_COOLDOWN_MS
+                    when {
+                        usedByOther -> "active on another tab"
+                        inCooldown -> "on 30m cooldown (used ${((now - (prevTs ?: now)) / 60_000L)}m ago)"
+                        else -> {
+                            activeIps[tabIndex] = geo.ip
+                            recentIps[geo.ip] = now
+                            null
+                        }
                     }
                 }
-                if (!duplicate) {
+                if (rejectReason == null) {
                     bridges[tabIndex] = bridge
                     return Triple(bridge, sessionId, geo)
                 } else {
-                    addDeepLog("Tab $tabIndex", "WARN", "DEDUP", "IP ${geo.ip} already used by another tab -> rotating Session ID")
+                    addDeepLog("Tab $tabIndex", "WARN", "DEDUP", "IP ${geo.ip} $rejectReason -> rotating SID")
                     bridge.stop()
                 }
             } else {
@@ -548,13 +652,18 @@ object PilotCoordinator {
                 )
                 bridge.stop()
             }
-            delay(1500L)
+            delay(1300L)
         }
         return null
     }
 
     private suspend fun bindTabWorker(context: Context, tabIndex: Int): ITabWorker? {
-        workers[tabIndex]?.let { return it }
+        workers[tabIndex]?.let { existing ->
+            if (runCatching { existing.asBinder().pingBinder() }.getOrDefault(false)) {
+                return existing
+            }
+            workers.remove(tabIndex)
+        }
         val cls = when (tabIndex) {
             1 -> TabWorkerService1::class.java
             2 -> TabWorkerService2::class.java
@@ -573,12 +682,14 @@ object PilotCoordinator {
 
             override fun onServiceDisconnected(name: ComponentName?) {
                 workers.remove(tabIndex)
-                addDeepLog("Tab $tabIndex", "WARN", "IPC", "Worker service :tab$tabIndex disconnected")
             }
         }
         connections[tabIndex] = conn
         val ok = context.bindService(intent, conn, Context.BIND_AUTO_CREATE)
-        if (!ok) return null
+        if (!ok) {
+            connections.remove(tabIndex)
+            return null
+        }
 
         val deadline = System.currentTimeMillis() + 8_000L
         while (boundWorker == null && System.currentTimeMillis() < deadline) {

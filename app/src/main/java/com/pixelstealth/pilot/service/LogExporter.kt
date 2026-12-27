@@ -40,7 +40,7 @@ object LogExporter {
             timeZone = TimeZone.getTimeZone("UTC")
         }
         val root = JSONObject()
-        root.put("reportFormat", "pixelstealth_diagnostic_v2")
+        root.put("reportFormat", "pixelstealth_diagnostic_v4")
         root.put("exportedAtUtc", isoFmt.format(Date()))
 
         root.put("device", JSONObject().apply {
@@ -92,6 +92,8 @@ object LogExporter {
             put("totalRedirects", metrics.totalRedirects)
             put("ipLockedOk", metrics.ipLockedOk)
             put("ipDriftCount", metrics.ipDriftCount)
+            put("deepCleanCount", metrics.deepCleanCount)
+            put("nativeTouchCount", metrics.nativeTouchCount)
             put("errorCount", metrics.errorCount)
             put("warnCount", metrics.warnCount)
             put("errorBreakdown", errorBreakdown)

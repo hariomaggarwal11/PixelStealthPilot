@@ -337,7 +337,7 @@ private fun DashboardView(
         ) {
             Column {
                 Text("PixelStealth Pilot", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
-                Text("Pixel 9 Local Engine \u2022 v3 Hard-Lock", fontSize = 12.sp, color = TextSecondary)
+                Text("Pixel 9 Local Engine \u2022 v4 Hardened Stealth", fontSize = 12.sp, color = TextSecondary)
             }
             StatusPill(
                 text = if (running) "RUNNING" else "IDLE",
@@ -548,7 +548,7 @@ private fun TabStatusCard(tab: TabLiveState) {
     val statusColor = when (tab.status) {
         "REDIRECTED", "DWELLING", "BROWSING" -> AccentGreen
         "ERROR", "ABORTED" -> AccentRed
-        "COOLDOWN", "RETRY" -> AccentAmber
+        "COOLDOWN", "RETRY", "WIPING" -> AccentAmber
         "IDLE" -> TextMuted
         else -> AccentBlue
     }
@@ -840,7 +840,7 @@ private fun LiveLogsView(
         when (filter) {
             "ERR" -> logs.filter { it.level == "ERROR" || it.level == "WARN" }
             "NET" -> logs.filter { it.tag in setOf("IP", "IP_CHECK", "PROXY", "PROXY_ERR", "PROXY_TEST", "NET_ERR", "HTTP_ERR", "SSL_ERR") }
-            "FLOW" -> logs.filter { it.tag in setOf("FLOW", "CTA", "DWELL", "URL_NAV", "STEALTH", "STEALTH_AUDIT", "JS_CONSOLE") }
+            "FLOW" -> logs.filter { it.tag in setOf("FLOW", "CTA", "DWELL", "URL_NAV", "STEALTH", "STEALTH_AUDIT", "NATIVE_TOUCH", "INTENT_RESOLVE", "DEEP_CLEAN", "JS_CONSOLE") }
             "SHIZUKU" -> logs.filter { it.source == "Shizuku" || it.tag.startsWith("SHIZUKU") || it.tag == "SYNC" }
             else -> logs
         }
@@ -940,8 +940,8 @@ private fun LiveLogsView(
                 val badgeColor = when {
                     entry.level == "ERROR" -> AccentRed
                     entry.level == "WARN" -> AccentAmber
-                    entry.tag in setOf("IP", "IP_CHECK", "CTA", "SHIZUKU_VERIFY") -> AccentGreen
-                    entry.tag in setOf("STEALTH", "STEALTH_AUDIT") -> AccentCyan
+                    entry.tag in setOf("IP", "IP_CHECK", "CTA", "SHIZUKU_VERIFY", "NATIVE_TOUCH", "INTENT_RESOLVE") -> AccentGreen
+                    entry.tag in setOf("STEALTH", "STEALTH_AUDIT", "DEEP_CLEAN") -> AccentCyan
                     else -> AccentBlue
                 }
                 Card(

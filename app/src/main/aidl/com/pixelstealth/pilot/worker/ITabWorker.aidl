@@ -22,4 +22,5 @@ interface ITabWorker {
     );
     void stopTask();
     void clearSessionData();
+    void terminateProcess();
 }
